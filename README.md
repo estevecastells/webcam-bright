@@ -61,6 +61,13 @@ The first time a call turns the camera on, macOS asks whether WebcamBright may u
 
 **Upgrading from the background helper:** earlier versions ran as a LaunchAgent. The installer removes that agent for you. It stops if it finds a WebcamBright helper under another label, because two copies would fight over the camera.
 
+### Homebrew
+
+```sh
+brew tap estevecastells/tap
+brew install --cask --no-quarantine estevecastells/tap/webcam-bright
+```
+
 ### From source
 
 You need Apple's command line tools. No full Xcode, no third-party dependencies. This is also the way to run it on an Intel Mac.
@@ -208,6 +215,8 @@ Measured values for other cameras are the most useful contribution. See [CONTRIB
 - **[MacFanOptimizer](https://github.com/estevecastells/macfanoptimizer)** — Automatic, temperature-driven fan control for Apple Silicon MacBooks (Macs Fan Control alternative)
 - **[MacDetour](https://github.com/estevecastells/macdetour)** — Menu bar switch that routes only blocked IPs through your own SSH tunnel
 - **[Vroom](https://github.com/estevecastells/vroom)** — Record screen, camera and mic to your own Cloudflare R2 with instant share links (Loom alternative)
+
+Install any of these via Homebrew: `brew tap estevecastells/tap` ([homebrew-tap](https://github.com/estevecastells/homebrew-tap)).
 
 ## License
 
