@@ -147,6 +147,90 @@ do {
     check(dropped.exposure == 156 && dropped.gain > 80, "read back before moving")
 }
 
+// MARK: Bright room: dimming brightness at a shorter exposure doesn't lock out shorter ones.
+
+do {
+    var levers = Levers()
+    levers.readBack(Levers.Reading(exposure: 156, gain: 0, brightness: brightnessRange.lowerBound))
+    // Drop from 15.6 ms to 7.8 ms (brightness resets to 128).
+    check(levers.adjust(toward: 180, target: 115) { Levers.Reading() } == .exposure && levers.exposure == 78,
+          "bright room step-down: moves to 7.8 ms")
+    // Still too bright at 7.8 ms: dim brightness to 124 (7.8 ms is not too dark).
+    check(levers.adjust(toward: 135, target: 115) { Levers.Reading() } == .brightness && levers.brightness == 124,
+          "bright room step-down: dims brightness at 7.8 ms")
+    // Brief shadow: brightness returns to 128 without leaving 7.8 ms.
+    check(levers.adjust(toward: 100, target: 115) { Levers.Reading() } == .brightness && levers.brightness == 128 && levers.exposure == 78,
+          "bright room step-down: recovers brightness without leaving 7.8 ms")
+    // Bright again: brightness walks back to 80, then exposure must still step down to 3.9 ms.
+    for _ in 0..<12 { _ = levers.adjust(toward: 200, target: 115) { Levers.Reading() } }
+    check(levers.adjust(toward: 200, target: 115) { Levers.Reading() } == .exposure && levers.exposure == 39,
+          "bright room step-down: can still step down to 3.9 ms (got \(levers.exposure))")
+}
+
+// MARK: Low-light exit checks what the camera really has before moving.
+
+do {
+    var dropped = Levers()
+    dropped.readBack(Levers.Reading(exposure: 312, gain: 30, brightness: 128))
+    // Camera already fell back to 15.6 ms on its own: don't bump gain by lowLightOffset.
+    let m1 = dropped.adjust(toward: 115, target: 115) { Levers.Reading(exposure: 156, gain: 30, brightness: 128) }
+    check(m1 == nil && dropped.exposure == 156 && dropped.gain == 30,
+          "low-light exit: no-op when camera already returned to 15.6 ms (move=\(String(describing: m1)), gain=\(dropped.gain))")
+
+    var highGain = Levers()
+    highGain.readBack(Levers.Reading(exposure: 312, gain: 30, brightness: 128))
+    // Camera's real gain is still 80 in low-light mode: stay in low-light and read only once.
+    var reads = 0
+    let m2 = highGain.adjust(toward: 60, target: 115) {
+        reads += 1
+        return Levers.Reading(exposure: 312, gain: 80, brightness: 128)
+    }
+    check(m2 == .gain && highGain.lowLight && highGain.gain > 80 && reads == 1,
+          "low-light exit: stays in low-light when camera reports gain 80 (move=\(String(describing: m2)), exp=\(highGain.exposure), gain=\(highGain.gain), reads=\(reads))")
+
+    // Camera discovered to be in low-light with low gain during readBack exits immediately.
+    var discovered = Levers()
+    let m3 = discovered.adjust(toward: 200, target: 115) { Levers.Reading(exposure: 312, gain: 0, brightness: 80) }
+    check(m3 == .lowLightOff && discovered.exposure == 156 && discovered.gain == lowLightOffset,
+          "low-light exit: exits when readBack reveals 31.2 ms at low gain (move=\(String(describing: m3)), exp=\(discovered.exposure), gain=\(discovered.gain))")
+}
+
+// MARK: Out-of-range camera gain (> maxGain or negative) is recovered safely.
+
+do {
+    // Gain above maxGain gets darker on the C920: pull back to maxGain at 30 fps instead of 25 fps at gain 150.
+    var levers = Levers()
+    let m1 = levers.adjust(toward: 60, target: 115) { Levers.Reading(exposure: 156, gain: 160, brightness: 128) }
+    check(m1 == .gain && levers.gain == maxGain && !levers.lowLight,
+          "gain > maxGain at 15.6 ms: pulls back to maxGain at 30 fps (move=\(String(describing: m1)), exp=\(levers.exposure), gain=\(levers.gain))")
+
+    // Same in low-light mode: must not wedge returning nil at gain 160.
+    var lowLight = Levers()
+    let m2 = lowLight.adjust(toward: 60, target: 115) { Levers.Reading(exposure: 312, gain: 160, brightness: 128) }
+    check(m2 == .gain && lowLight.gain == maxGain,
+          "gain > maxGain in low-light: pulls back to maxGain (move=\(String(describing: m2)), gain=\(lowLight.gain))")
+
+    // Negative readback is clamped to 0.
+    var neg = Levers()
+    neg.readBack(Levers.Reading(gain: -10))
+    check(neg.gain == 0, "read back: negative gain clamped to 0 (got \(neg.gain))")
+}
+
+// MARK: Non-finite or extreme measurements don't crash or poison gainPerUnit.
+
+do {
+    var levers = Levers()
+    _ = levers.adjust(toward: 60, target: 115) { Levers.Reading() }  // records lastGainMove
+    let rateBefore = levers.gainPerUnit
+    check(levers.adjust(toward: .nan, target: 115) { Levers.Reading() } == nil, "NaN measured returns nil")
+    check(levers.adjust(toward: .infinity, target: 115) { Levers.Reading() } == nil, "+inf measured returns nil")
+    check(levers.adjust(toward: -.infinity, target: 115) { Levers.Reading() } == nil, "-inf measured returns nil")
+    check(levers.adjust(toward: 60, target: .infinity) { Levers.Reading() } == nil, "+inf target returns nil")
+    check(levers.gainPerUnit == rateBefore, "non-finite measured doesn't poison gainPerUnit (\(levers.gainPerUnit))")
+    let huge = levers.adjust(toward: -1e30, target: 115) { Levers.Reading() }
+    check(huge == .gain && levers.gain <= maxGain, "extreme finite error doesn't overflow Int")
+}
+
 // MARK: Tone follows the room: daylight contrast, rising to 140 in a screen-lit room.
 
 do {
