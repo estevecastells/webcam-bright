@@ -50,59 +50,84 @@ public struct Levers: Equatable, Sendable {
         if let e = r.exposure {
             rung = exposureLadder.indices.min { abs(exposureLadder[$0] - e) < abs(exposureLadder[$1] - e) } ?? rung
         }
-        if let g = r.gain { gain = g }
+        if let g = r.gain { gain = max(0, g) }
         if let b = r.brightness { brightness = b }
+    }
+
+    private mutating func exitLowLight() -> Move {
+        rung = normalTopRung
+        gain = max(0, min(maxGain, gain + lowLightOffset))
+        return .lowLightOff
     }
 
     /// One measurement of the face (or of the whole picture when there is no face): moves at most
     /// one lever and returns it, or returns nil when the face is close enough or nothing is left to
     /// move. `reading` is asked for what the camera has just before a move.
     public mutating func adjust(toward measured: Double, target: Double, reading: () -> Reading) -> Move? {
+        guard measured.isFinite, target.isFinite else {
+            lastGainMove = nil
+            return nil
+        }
         // Learn how much the last gain change actually moved the face.
         if let move = lastGainMove {
-            let perUnit = (measured - move.faceBefore) / Double(move.delta)
-            if perUnit > 0.2 { gainPerUnit = min(6, max(0.5, 0.5 * gainPerUnit + 0.5 * perUnit)) }
+            if move.delta != 0 {
+                let perUnit = (measured - move.faceBefore) / Double(move.delta)
+                if perUnit.isFinite, perUnit > 0.2 {
+                    gainPerUnit = min(6, max(0.5, 0.5 * gainPerUnit + 0.5 * perUnit))
+                }
+            }
             lastGainMove = nil
         }
+        var didRead = false
         // Light enough again for 15.6 ms: back to 30 fps with the picture about as bright. Checked
         // even when the face is on target, or a call that started in the dark would stay at 25 fps.
         if rung > normalTopRung && gain < lowLightExitGain {
-            rung = normalTopRung
-            gain += lowLightOffset
-            return .lowLightOff
+            readBack(reading())
+            didRead = true
+            if rung > normalTopRung && gain < lowLightExitGain { return exitLowLight() }
         }
         let error = target - measured
         guard abs(error) > deadband else { return nil }
-        readBack(reading())
+        if !didRead {
+            readBack(reading())
+            if rung > normalTopRung && gain < lowLightExitGain { return exitLowLight() }
+        }
         let gainBefore = gain
-        let gainStep = max(1, min(8, Int((abs(error) / gainPerUnit * 0.6).rounded())))
+        let gainStep = Int(min(8.0, max(1.0, (abs(error) / gainPerUnit * 0.6).rounded())))
         let move: Move
 
         let topRung = exposureLadder.count - 1
         if error > 0 {  // too dark: undo dimming, longer exposure up to 30 fps, gain, then low-light mode
-            if let down = movedDownTo, rung == down { lowestRung = min(rung + 1, normalTopRung) }
-            movedDownTo = nil
             if brightness < brightnessRange.upperBound {
                 brightness = min(brightnessRange.upperBound, brightness + brightnessStep); move = .brightness
             } else if rung < normalTopRung {
+                if let down = movedDownTo, rung == down { lowestRung = max(lowestRung, min(rung + 1, normalTopRung)) }
+                movedDownTo = nil
                 rung += 1; move = .exposure
+            } else if gain > maxGain {
+                // Above maxGain the sensor gets darker again: pull back into the usable range first.
+                gain = maxGain; move = .gain
             } else if rung == normalTopRung && gain < lowLightGain {
                 gain = min(lowLightGain, gain + gainStep); move = .gain
             } else if rung == normalTopRung {
-                rung = topRung; gain = max(0, gain - lowLightOffset); move = .lowLightOn
+                rung = topRung; gain = max(0, min(maxGain, gain - lowLightOffset)); move = .lowLightOn
             } else if gain < maxGain {
                 gain = min(maxGain, gain + gainStep); move = .gain
             } else { return nil }
         } else {        // too bright: less gain first (low-light mode ends above), dim gently, then shorter exposure
             if gain > 0 {
-                gain = max(0, gain - gainStep); move = .gain
+                movedDownTo = nil
+                gain = max(0, min(maxGain, gain - gainStep)); move = .gain
             } else if brightness > brightnessRange.lowerBound {
+                movedDownTo = nil
                 brightness = max(brightnessRange.lowerBound, brightness - brightnessStep); move = .brightness
             } else if rung > lowestRung {
                 rung -= 1; brightness = brightnessRange.upperBound; movedDownTo = rung; move = .exposure
             } else { return nil }
         }
-        if move == .gain { lastGainMove = GainMove(delta: gain - gainBefore, faceBefore: measured) }
+        if move == .gain, gainBefore <= maxGain, gain != gainBefore {
+            lastGainMove = GainMove(delta: gain - gainBefore, faceBefore: measured)
+        }
         return move
     }
 
