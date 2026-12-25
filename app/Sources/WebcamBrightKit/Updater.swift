@@ -32,9 +32,13 @@ public struct Version: Comparable, CustomStringConvertible, Sendable {
 
     public init?(_ s: String) {
         let trimmed = s.hasPrefix("v") ? String(s.dropFirst()) : s
-        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
-        guard !parts.isEmpty, parts.allSatisfy({ $0 != nil }) else { return nil }
-        self.parts = parts.compactMap { $0 }
+        let segments = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard !segments.isEmpty,
+              segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0 >= "0" && $0 <= "9" } })
+        else { return nil }
+        let parts = segments.compactMap { Int($0) }
+        guard parts.count == segments.count else { return nil }
+        self.parts = parts
     }
 
     public static func < (a: Version, b: Version) -> Bool {
@@ -118,9 +122,12 @@ public struct ReleaseVerifier {
     /// `shasum -a 256` output: "<hex>  <name>" per line.
     public static func parseSums(_ text: String) -> [String: String] {
         var out: [String: String] = [:]
-        for line in text.split(separator: "\n") {
-            let fields = line.split(separator: " ", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            if fields.count == 2 { out[fields[1].trimmingCharacters(in: CharacterSet(charactersIn: "*"))] = fields[0].lowercased() }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: " ", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if fields.count == 2 {
+                let name = fields[1].trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+                if !fields[0].isEmpty, !name.isEmpty { out[name] = fields[0].lowercased() }
+            }
         }
         return out
     }

@@ -26,6 +26,6 @@ let package = Package(
         .executableTarget(name: "RenderScreenshots", dependencies: ["WebcamBrightUI", "WebcamBrightKit"]),
         // Self-checking test runner for the lever logic. XCTest isn't available with the Command
         // Line Tools alone, so `swift run KitChecks` works on any setup.
-        .executableTarget(name: "KitChecks", dependencies: ["WebcamBrightKit"]),
+        .executableTarget(name: "KitChecks", dependencies: ["WebcamBrightKit", "WebcamBrightUI"]),
     ]
 )

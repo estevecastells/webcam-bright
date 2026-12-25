@@ -4,6 +4,7 @@
 import CryptoKit
 import Foundation
 import WebcamBrightKit
+import WebcamBrightUI
 
 var failures = 0
 var passed = 0
@@ -196,6 +197,7 @@ do {
     check(Version("v0.10.0")! > Version("0.9.9")! && Version("1.0")! == Version("1.0.0")! && Version("0.1.0")! < Version("0.1.1")!,
           "version ordering")
     check(Version("v1.x") == nil && Version("") == nil && Version("1..2") == nil && Version("1.") == nil, "invalid versions rejected")
+    check(Version("-1.0") == nil && Version("1.-2") == nil && Version("+1.0") == nil, "negative or signed versions rejected")
     let json = #"""
     {"tag_name": "v0.3.0", "html_url": "https://github.com/estevecastells/webcam-bright/releases/tag/v0.3.0",
      "draft": false, "prerelease": false, "body": "Notes",
@@ -226,6 +228,8 @@ do {
     check((try? rotated.verifiedSums(sums: payload, signature: goodSig)) != nil, "signature from any listed key accepted")
     check((try? ReleaseVerifier(publicKeysBase64: [])) == nil, "an empty key list is refused")
     check(ReleaseVerifier.parseSums("ABC  *a.zip\nbad line\n")["a.zip"] == "abc", "parses binary-mode shasum lines")
+    let crlfSums = ReleaseVerifier.parseSums("ABC  *a.zip\r\nDEF  b.zip\r\n")
+    check(crlfSums["a.zip"] == "abc" && crlfSums["b.zip"] == "def", "parses CRLF shasum lines")
 
     let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("kitchecks-\(getpid()).bin")
     try! Data("hello".utf8).write(to: tmpFile)
@@ -235,6 +239,140 @@ do {
     check((try? ReleaseVerifier.check(tmpFile, named: "f", in: ["f": String(repeating: "0", count: 64)])) == nil,
           "checksum mismatch rejected")
     check((try? ReleaseVerifier.check(tmpFile, named: "g", in: ["f": helloHex])) == nil, "missing checksum entry rejected")
+}
+
+// MARK: Auto-update orchestration: retry after mid-download call, re-entrancy, off-main-thread tool execution, relaunch
+
+@MainActor
+final class CompletionFlag {
+    var done = false
+}
+
+func runMainActorCheck(timeout: TimeInterval = 5, _ body: @escaping @MainActor () async -> Void) {
+    let flag = MainActor.assumeIsolated { CompletionFlag() }
+    Task { @MainActor in
+        await body()
+        flag.done = true
+    }
+    let deadline = Date().addingTimeInterval(timeout)
+    while !MainActor.assumeIsolated({ flag.done }) && Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    check(MainActor.assumeIsolated { flag.done }, "async check completed before timeout")
+}
+
+do {
+    let feedURL = FileManager.default.temporaryDirectory.appendingPathComponent("kitchecks-feed-\(getpid()).json")
+    let feedJSON = #"""
+    {"tag_name": "v99.0.0", "html_url": "https://github.com/estevecastells/webcam-bright/releases/tag/v99.0.0",
+     "draft": false, "prerelease": false, "assets": []}
+    """#
+    try! Data(feedJSON.utf8).write(to: feedURL)
+    defer { try? FileManager.default.removeItem(at: feedURL) }
+
+    // 1. Auto-install must retry after a call starts mid-download and later ends.
+    runMainActorCheck {
+        let suite = "webcam-bright.kitchecks.updates.retry.\(getpid())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let updates = Updates(defaults: defaults)
+        updates.idlePollInterval = .milliseconds(20)
+        updates.autoInstall = true
+
+        var busy = false
+        var downloadAttempts = 0
+        var installCount = 0
+        updates.isBusy = { busy }
+        updates.performDownload = { _, progress in
+            await progress("Downloading…")
+            let attempt = await MainActor.run { () -> Int in
+                downloadAttempts += 1
+                if downloadAttempts == 1 { busy = true }  // call starts during first download
+                return downloadAttempts
+            }
+            let work = FileManager.default.temporaryDirectory.appendingPathComponent("kitchecks-stage-\(getpid())-\(attempt)")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            return (work, work.appendingPathComponent("WebcamBright.app"))
+        }
+        updates.performInstall = { _ in installCount += 1 }
+
+        await updates.check(userInitiated: false, feed: feedURL)
+        for _ in 0..<25 where downloadAttempts == 0 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        check(downloadAttempts == 1 && installCount == 0,
+              "auto-install defers when call starts mid-download (attempts=\(downloadAttempts), installs=\(installCount))")
+
+        // Call ends: the pending auto-update must retry and install on its own.
+        busy = false
+        for _ in 0..<25 where installCount == 0 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        check(installCount == 1 && downloadAttempts == 2,
+              "auto-install retries once call ends (attempts=\(downloadAttempts), installs=\(installCount))")
+    }
+
+    // 2. Concurrent install() calls must not start duplicate downloads.
+    runMainActorCheck {
+        let suite = "webcam-bright.kitchecks.updates.reentry.\(getpid())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let updates = Updates(defaults: defaults)
+        updates.autoInstall = false
+
+        var downloadAttempts = 0
+        var installCount = 0
+        updates.performDownload = { _, progress in
+            try? await Task.sleep(for: .milliseconds(40))
+            await progress("Downloading…")
+            let attempt = await MainActor.run { () -> Int in
+                downloadAttempts += 1
+                return downloadAttempts
+            }
+            let work = FileManager.default.temporaryDirectory.appendingPathComponent("kitchecks-reentry-\(getpid())-\(attempt)")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            return (work, work.appendingPathComponent("WebcamBright.app"))
+        }
+        updates.performInstall = { _ in installCount += 1 }
+
+        await updates.check(userInitiated: true, feed: feedURL)
+        async let first: Void = updates.install()
+        async let second: Void = updates.install()
+        _ = await (first, second)
+        check(downloadAttempts == 1 && installCount == 1,
+              "concurrent install() runs only once (attempts=\(downloadAttempts), installs=\(installCount))")
+    }
+
+    // 3. Running external tools (ditto/codesign) must not block the main actor.
+    runMainActorCheck {
+        var finishedRun = false
+        let running = Task { @MainActor in
+            try? await Updates.run("/bin/sleep", ["0.2"])
+            finishedRun = true
+        }
+        var ranWhileSleeping = false
+        let probe = Task { @MainActor in
+            ranWhileSleeping = !finishedRun
+        }
+        await probe.value
+        await running.value
+        check(ranWhileSleeping, "Updates.run does not block MainActor")
+    }
+
+    // 4. Relaunch script waits for the exiting PID instead of a hardcoded 1s sleep.
+    let args = Updates.relaunchArguments(pid: 4242, bundlePath: "/Applications/My App/WebcamBright.app")
+    let script = args.count >= 2 ? args[1] : ""
+    check(script.contains("kill -0") && !script.contains("sleep 1;") && args.contains("4242")
+          && args.contains("/Applications/My App/WebcamBright.app"),
+          "relaunch script waits for exiting PID and passes bundle path safely")
+    let syntaxCheck = Process()
+    syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/sh")
+    syntaxCheck.arguments = ["-n", "-c", script]
+    try! syntaxCheck.run()
+    syntaxCheck.waitUntilExit()
+    check(syntaxCheck.terminationStatus == 0, "relaunch script is valid POSIX sh")
 }
 
 print(failures == 0 ? "All \(passed) checks passed" : "\(failures) of \(passed + failures) checks failed")
